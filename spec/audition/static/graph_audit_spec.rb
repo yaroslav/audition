@@ -233,6 +233,125 @@ RSpec.describe Audition::Static::GraphAudit do
     end
   end
 
+  describe "memoization behind a main-Ractor guard" do
+    def memo_class(body)
+      "class Cache\n  class << self\n#{body}  end\nend\n"
+    end
+
+    {
+      "if modifier" =>
+        "    def get = (@v ||= compute.freeze if Ractor.main?)\n",
+      "return with modifier" =>
+        "    def get\n      return @v ||= compute.freeze if Ractor.main?\n" \
+        "      other\n    end\n",
+      "unless else" =>
+        "    def get\n      unless Ractor.main?\n        other\n" \
+        "      else\n        @v ||= compute.freeze\n      end\n    end\n",
+      "ternary" =>
+        "    def get = Ractor.main? ? (@v ||= compute.freeze) : other\n",
+      "current == main" =>
+        "    def get\n      if Ractor.current == Ractor.main\n" \
+        "        @v ||= compute.freeze\n      end\n    end\n",
+      "negated if with else" =>
+        "    def get\n      if !Ractor.main?\n        other\n" \
+        "      else\n        @v ||= compute.freeze\n      end\n    end\n",
+      "version gate" =>
+        "    def get\n      if !RACTOR_AWARE || Ractor.main?\n" \
+        "        @v ||= compute.freeze\n      end\n    end\n",
+      "early return unless" =>
+        "    def get\n      return other unless Ractor.main?\n\n" \
+        "      @v ||= compute.freeze\n    end\n",
+      "early raise if not main" =>
+        "    def get\n      raise \"main only\" if !Ractor.main?\n\n" \
+        "      @v ||= compute.freeze\n    end\n"
+    }.each do |form, body|
+      it "notes a frozen memo written under #{form}" do
+        findings = findings_for("cache.rb" => memo_class(body))
+
+        expect(findings.size).to eq(1)
+        expect(findings.first.severity).to eq(:info)
+        expect(findings.first.message).to include("main-Ractor guard")
+      end
+    end
+
+    it "warns when the guarded value is not provably shareable" do
+      findings = findings_for(
+        "cache.rb" => memo_class(
+          "    def get = (@v ||= compute if Ractor.main?)\n"
+        )
+      )
+
+      expect(findings.map(&:severity)).to eq([:warning])
+    end
+
+    it "lets a plain setter beside a guarded memo share its verdict" do
+      findings = findings_for(
+        "cache.rb" => memo_class(
+          "    def get = (@v ||= compute.freeze if Ractor.main?)\n" \
+          "    def v=(value)\n      @v = value.freeze\n    end\n"
+        )
+      )
+
+      expect(findings.size).to eq(2)
+      expect(findings.map(&:severity).uniq).to eq([:info])
+    end
+
+    it "keeps an unguarded memo an error" do
+      findings = findings_for(
+        "cache.rb" => memo_class("    def get = (@v ||= compute)\n")
+      )
+
+      expect(findings.map(&:severity)).to eq([:error])
+    end
+
+    it "keeps a plain setter without any guard an error" do
+      findings = findings_for(
+        "cache.rb" => memo_class("    def v=(value)\n      @v = value\n    end\n")
+      )
+
+      expect(findings.map(&:severity)).to eq([:error])
+    end
+
+    it "keeps a memo an error when the guard tests something else" do
+      findings = findings_for(
+        "cache.rb" => memo_class(
+          "    def get = (@v ||= compute if ready?)\n"
+        )
+      )
+
+      expect(findings.map(&:severity)).to eq([:error])
+    end
+
+    it "keeps an error when a non-main branch also writes" do
+      findings = findings_for(
+        "cache.rb" => memo_class(
+          "    def get\n      if Ractor.main?\n        @v ||= compute.freeze\n" \
+          "      else\n        @v = other.freeze\n      end\n    end\n"
+        )
+      )
+
+      expect(findings).to all(have_attributes(severity: :error))
+    end
+
+    it "keeps a negated flag guard an error" do
+      findings = findings_for(
+        "cache.rb" => memo_class(
+          "    def get = (@v ||= compute if !DEBUG)\n"
+        )
+      )
+
+      expect(findings.map(&:severity)).to eq([:error])
+    end
+
+    it "does not offer a fix inside a guarded memo" do
+      source = memo_class("    def get = (@v ||= compute if Ractor.main?)\n")
+      file = Audition::Static::SourceFile.new(source: source, path: "cache.rb")
+      findings = findings_for("cache.rb" => source)
+
+      expect(Audition::Rewriters::Memoization.plan(file, findings)).to be_empty
+    end
+  end
+
   it "does not flag instance-level ivars" do
     findings = findings_for(
       "a.rb" => "class A\n  def x = (@ok = 1)\nend\n"
