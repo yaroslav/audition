@@ -328,6 +328,9 @@ Static, with file:line precision:
   memo whose write is proxied to the main Ractor
   (`@x || on_main(self) { @x ||= ... }`) is reported as that
   escape hatch, not as a raw memo.
+  A memo written only behind a main-Ractor check
+  (`Ractor.main?`, `Ractor.current == Ractor.main`, or an early
+  return off main) is a warning, or info when the value is frozen.
 - **Constants that are not deeply shareable**: bare mutable
   literals, interpolated strings, the subtle shallow freeze
   (`[[1], [2]].freeze` still raises; Audition explains why), and

@@ -230,6 +230,7 @@ module Audition
           # A memo written inside an on_main block already runs
           # on the main Ractor; the audit rates the shape itself.
           next if ops.any? { |op| op[:proxied] }
+          next if ops.any? { |op| op[:main_guarded] }
 
           memos = memo_sites(ops)
           if memos.empty?
@@ -624,6 +625,7 @@ module Audition
           @def_stack = []
           @defined_depth = 0
           @proxy_depth = 0
+          @main_depth = 0
           super
         end
 
@@ -705,8 +707,31 @@ module Audition
           if name
             record(node, :guard, name)
           else
-            super
+            visit_main_branches(node, node.statements,
+              node.subsequent, main_when_true?(node.predicate),
+              main_when_false?(node.predicate))
           end
+        end
+
+        def visit_unless_node(node)
+          visit_main_branches(node, node.statements,
+            node.else_clause, main_when_false?(node.predicate),
+            main_when_true?(node.predicate))
+        end
+
+        # Statements after `return`/`raise` taken only off the
+        # main Ractor (`return unless Ractor.main?`) run on main.
+        def visit_statements_node(node)
+          raised = 0
+          node.body.each do |statement|
+            visit(statement)
+            if main_only_exit?(statement)
+              @main_depth += 1
+              raised += 1
+            end
+          end
+        ensure
+          @main_depth -= raised
         end
 
         {
@@ -724,6 +749,136 @@ module Audition
         end
 
         private
+
+        # The predicate is visited unguarded; each branch is
+        # visited as main-Ractor code when its condition implies it.
+        def visit_main_branches(node, taken, other, taken_main,
+          other_main)
+          visit(node.predicate)
+          [[taken, taken_main], [other, other_main]].each do |branch, main|
+            next unless branch
+
+            @main_depth += 1 if main
+            begin
+              visit(branch)
+            ensure
+              @main_depth -= 1 if main
+            end
+          end
+        end
+
+        # `if`/`unless` whose body only returns or raises and whose
+        # fall-through side implies the main Ractor.
+        def main_only_exit?(node)
+          case node
+          when Prism::IfNode
+            exits?(node.statements) && !node.subsequent &&
+              main_when_false?(node.predicate)
+          when Prism::UnlessNode
+            exits?(node.statements) && !node.else_clause &&
+              main_when_true?(node.predicate)
+          else
+            false
+          end
+        end
+
+        def exits?(statements)
+          body = statements&.body
+          return false unless body&.size == 1
+
+          exit_node = body[0]
+          exit_node.is_a?(Prism::ReturnNode) ||
+            (exit_node.is_a?(Prism::CallNode) &&
+              exit_node.receiver.nil? &&
+              %i[raise fail].include?(exit_node.name))
+        end
+
+        # True only when the predicate being truthy proves the
+        # code runs on the main Ractor: `Ractor.main?`,
+        # `Ractor.current == Ractor.main`, `&&` with either, `||`
+        # with both, and `!` of the opposite. A negated constant
+        # (`!RACTOR_AWARE`) is a feature gate: without Ractor
+        # support there is no other Ractor.
+        def main_when_true?(node)
+          case node
+          when Prism::ParenthesesNode then main_in_parens?(node, true)
+          when Prism::AndNode
+            main_when_true?(node.left) || main_when_true?(node.right)
+          when Prism::OrNode
+            main_when_true?(node.left) && main_when_true?(node.right) ||
+              (feature_gate?(node.left) && main_when_true?(node.right))
+          when Prism::CallNode then main_call?(node, true)
+          else false
+          end
+        end
+
+        def feature_gate?(node)
+          node.is_a?(Prism::CallNode) && node.name == :! &&
+            node.receiver.is_a?(Prism::ConstantReadNode)
+        end
+
+        def main_when_false?(node)
+          case node
+          when Prism::ParenthesesNode then main_in_parens?(node, false)
+          when Prism::AndNode
+            main_when_false?(node.left) && main_when_false?(node.right)
+          when Prism::OrNode
+            main_when_false?(node.left) || main_when_false?(node.right)
+          when Prism::CallNode then main_call?(node, false)
+          else false
+          end
+        end
+
+        def main_in_parens?(node, truthy)
+          body = node.body&.body
+          return false unless body&.size == 1
+
+          truthy ? main_when_true?(body[0]) : main_when_false?(body[0])
+        end
+
+        def main_call?(node, truthy)
+          case node.name
+          when :main?
+            truthy && ractor_const?(node.receiver)
+          when :!
+            return false unless node.receiver
+
+            if truthy
+              main_when_false?(node.receiver)
+            else
+              main_when_true?(node.receiver)
+            end
+          when :==, :!=
+            (node.name == :==) == truthy && current_is_main?(node)
+          else
+            false
+          end
+        end
+
+        # `Ractor.current == Ractor.main`, in either order.
+        def current_is_main?(node)
+          args = node.arguments&.arguments
+          return false unless node.receiver && args&.size == 1
+
+          [node.receiver, args[0]].map { |side| ractor_call(side) }
+            .sort == %i[current main]
+        end
+
+        def ractor_call(node)
+          return unless node.is_a?(Prism::CallNode) &&
+            node.arguments.nil? && ractor_const?(node.receiver)
+
+          node.name
+        end
+
+        def ractor_const?(node)
+          case node
+          when Prism::ConstantReadNode then node.name == :Ractor
+          when Prism::ConstantPathNode
+            node.parent.nil? && node.name == :Ractor
+          else false
+          end
+        end
 
         def guard_name(node)
           predicate = node.predicate
@@ -790,7 +945,8 @@ module Audition
             def_name: current_def && current_def[:name],
             def_node: current_def && current_def[:node],
             class_owner: @namespace.last[:kind] == :class,
-            proxied: @proxy_depth.positive?
+            proxied: @proxy_depth.positive?,
+            main_guarded: @main_depth.positive?
           }
         end
       end

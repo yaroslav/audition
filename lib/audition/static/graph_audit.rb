@@ -68,6 +68,18 @@ module Audition
         "genuinely must be computed at runtime, read the ivar " \
         "first and proxy only the write to the main Ractor, or " \
         "use Ractor.store_if_absent."
+      MAIN_GUARDED_WHY =
+        "Every write sits behind a main-Ractor check " \
+        "(Ractor.main? or Ractor.current == Ractor.main), so " \
+        "no non-main Ractor writes class state. A non-main " \
+        "Ractor can still raise Ractor::IsolationError reading " \
+        "the ivar unless the memoized value is shareable."
+      MAIN_GUARDED_FIX =
+        "Make the memoized value deeply frozen " \
+        "(Ractor.make_shareable) and warm it on the main " \
+        "Ractor before spawning others, or read it through a " \
+        "rescue of Ractor::IsolationError with a per-Ractor " \
+        "fallback (Ractor.store_if_absent)."
       BEST_EFFORT_WHY =
         "Writes wrap their value in Ractor.make_shareable with " \
         "a rescue fallback: shareable values are deeply frozen " \
@@ -781,6 +793,18 @@ module Audition
               why: FROZEN_MEMO_WHY,
               fix: FROZEN_MEMO_FIX
             )
+          when :main_guarded, :main_guarded_frozen
+            finding_at(
+              defn,
+              check: "class-level-state",
+              subject: "#{owner}/#{variable}",
+              severity:
+                (verdict == :main_guarded) ? :warning : :info,
+              message: "#{variable} on #{owner} is written only " \
+                       "behind a main-Ractor guard",
+              why: MAIN_GUARDED_WHY,
+              fix: MAIN_GUARDED_FIX
+            )
           when :best_effort
             finding_at(
               defn,
@@ -1342,8 +1366,8 @@ module Audition
       # Cross-file merge keeps the weakest promise: any dirty file
       # taints the group, and best-effort beats fully frozen.
       VERDICT_RANK = {
-        dirty: 0, best_effort: 1, proxied: 2, proxied_frozen: 3,
-        frozen: 4
+        dirty: 0, best_effort: 1, proxied: 2, main_guarded: 2,
+        proxied_frozen: 3, main_guarded_frozen: 3, frozen: 4
       }.freeze
 
       def weaker_verdict(existing, verdict)
@@ -1360,6 +1384,8 @@ module Audition
         if memos.any? && memos.all? { |m| m[:op][:proxied] }
           return proxied_verdict(ops, memos, classifier)
         end
+        main = main_guarded_verdict(ops, classifier)
+        return main if main
         if memos.any?
           return group_frozen?(ops, classifier) ? :frozen : :dirty
         end
@@ -1377,6 +1403,28 @@ module Audition
           best_effort_value?(w[:node].value)
         end
         (all_safe && wrapped) ? :best_effort : :dirty
+      end
+
+      # Every write sits behind a main-Ractor check, so no worker
+      # writes class state; like the proxy hatch, the value
+      # decides between a note and a warning (a worker's read of
+      # an unshareable value still raises). A plain setter beside
+      # a guarded write joins it: the group's contract is then
+      # main-written, and the setter is its configuration entry.
+      # A guard-idiom pair (defined? plus write) is left to the
+      # other verdicts.
+      def main_guarded_verdict(ops, classifier)
+        writes = ops.select { |op| %i[write or_write].include?(op[:kind]) }
+        return unless writes.any? { |op| op[:main_guarded] }
+        return unless writes.all? do |op|
+          op[:main_guarded] || op[:def_name].to_s.match?(/\A\w+=\z/)
+        end
+        return if ops.any? { |op| op[:kind] == :guard }
+
+        frozen = writes.all? do |op|
+          frozen_memo_value?(op[:node].value, classifier)
+        end
+        frozen ? :main_guarded_frozen : :main_guarded
       end
 
       # The read-then-proxy hatch, `@x || on_main(self) { @x ||= v }`:

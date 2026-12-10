@@ -1,5 +1,15 @@
 # Changelog
 
+## [Unreleased]
+
+- A class-level ivar written only behind a main-Ractor check
+  (`Ractor.main?`, `Ractor.current == Ractor.main`, in `if`,
+  `unless`, ternary, or an early `return`/`raise` off main) is
+  no longer an error: a warning, or an info note when the value
+  is provably frozen, like the proxied memo. A plain setter
+  beside such a memo shares its verdict. The unsafe fixer leaves
+  these groups alone.
+
 ## [0.4.1] - 2026-09-16
 
 - The constant classifier knows the return-type contracts of
